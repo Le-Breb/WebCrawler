@@ -1,15 +1,21 @@
 # file: async_bfs_crawler.py
 import asyncio
+import pickle
+import re
+import urllib.robotparser
+from urllib.parse import urljoin, urldefrag, urlparse, unquote
+
 import aiohttp
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urldefrag, urlparse, unquote
-import urllib.robotparser
 
-START_URL = "https://fr.wikipedia.org/wiki/Paris"
 MAX_CONCURRENCY = 10
-MAX_PAGES = 100  # stop after N pages to avoid going infinite
+MAX_PAGES = 1000  # stop after N pages to avoid going infinite
 
+visit_count = 0  # number of visited pages during current run
 visited = set()
+pages_per_word = dict()
+page_word_counts = dict()
+page_links = dict()
 
 async def can_fetch(session, url):
     parsed_url = urlparse(url)
@@ -29,7 +35,7 @@ async def can_fetch(session, url):
 
 async def fetch(session, url):
     if not await can_fetch(session, url):
-        return None # disallowed by robots.txt
+        return None  # disallowed by robots.txt
 
     try:
         HEADERS = {
@@ -42,7 +48,7 @@ async def fetch(session, url):
             else:
                 print(f"[!] Failed to fetch {url}: Status {resp.status}, Content-Type {resp.content_type}")
     except asyncio.TimeoutError:
-        return None # page took too long to respond
+        return None  # page took too long to respond
     except Exception as e:
         print(f"[!] Error fetching {url}: {e}")
     return None
@@ -55,12 +61,6 @@ def extract_links(base_url, soup):
         links.add(href)
     return links
 
-word_occurrences_per_page = dict()
-page_word_counts = dict()
-page_links = dict()
-
-import re
-
 def index_page_words(base_url, soup):
     text = soup.get_text()
     words = text.split()
@@ -69,15 +69,15 @@ def index_page_words(base_url, soup):
         if not re.sub('[^a-zA-Z]', '', word):
             continue
         word = word.lower()
-        if not word in word_occurrences_per_page:
-            word_occurrences_per_page[word] = dict()
-        if not base_url in word_occurrences_per_page[word]:
-            word_occurrences_per_page[word][base_url] = 1
+        if not word in pages_per_word:
+            pages_per_word[word] = dict()
+        if not base_url in pages_per_word[word]:
+            pages_per_word[word][base_url] = 1
         else:
-            word_occurrences_per_page[word][base_url] += 1
-
+            pages_per_word[word][base_url] += 1
 
 async def worker(name, session, queue):
+    global visit_count
     while True:
         url = await queue.get()
         if url in visited:
@@ -86,6 +86,7 @@ async def worker(name, session, queue):
 
         print(f"[{name}] Crawling: {unquote(url)}")
         visited.add(url)
+        visit_count += 1
 
         html = await fetch(session, url)
         if html:
@@ -98,7 +99,7 @@ async def worker(name, session, queue):
 
         queue.task_done()
 
-        if len(visited) >= MAX_PAGES:
+        if visit_count >= MAX_PAGES:
             # Stop the crawl by emptying the queue
             while not queue.empty():
                 queue.get_nowait()
@@ -113,7 +114,7 @@ async def crawl(start_url):
         tasks = [asyncio.create_task(worker(f"W{i}", session, queue))
                  for i in range(MAX_CONCURRENCY)]
 
-        await asyncio.gather(*tasks) # Wait for all URLs to be processed
+        await asyncio.gather(*tasks)  # Wait for all URLs to be processed
 
         for t in tasks:
             t.cancel()
@@ -140,7 +141,91 @@ def compute_page_ranks(d=0.85, iterations=10):
         ranks = new_ranks
     return ranks
 
+def normalize_page_ranks(ranks):
+    total = sum(ranks.values())
+    return {url: rank / total for url, rank in ranks.items()}
+
+def get_word_frequencies(word):
+    if word in pages_per_word:
+        occurrences = pages_per_word[word]
+        frequencies = {url: count / page_word_counts[url] for url, count in occurrences.items()}
+        return frequencies
+    return {}
+
+def save_data():
+    with open("visited_pages.pkl", "wb") as f:
+        pickle.dump(visited, f)
+    with open("word_occurrences.pkl", "wb") as f:
+        pickle.dump(pages_per_word, f)
+    with open("page_word_counts.pkl", "wb") as f:
+        pickle.dump(page_word_counts, f)
+    with open("page_links.pkl", "wb") as f:
+        pickle.dump(page_links, f)
+
+def load_data():
+    global visited, pages_per_word, page_word_counts, page_links
+    try:
+        with open("visited_pages.pkl", "rb") as f:
+            visited = pickle.load(f)
+        with open("word_occurrences.pkl", "rb") as f:
+            pages_per_word = pickle.load(f)
+        with open("page_word_counts.pkl", "rb") as f:
+            page_word_counts = pickle.load(f)
+        with open("page_links.pkl", "rb") as f:
+            page_links = pickle.load(f)
+    except FileNotFoundError:
+        pass
+
+def get_start_url():
+    # get sorted list of visited urls according to number of links pointing to them
+    incoming_links_for_unvisited_urls = {}
+    for src, links in page_links.items():
+        for dst in links:
+            if dst not in page_links:
+                if dst not in incoming_links_for_unvisited_urls:
+                    incoming_links_for_unvisited_urls[dst] = 1
+                else:
+                    incoming_links_for_unvisited_urls[dst] += 1
+    sorted_urls = sorted(incoming_links_for_unvisited_urls.items(), key=lambda x: x[1], reverse=True)
+
+    # return the first url that has not been visited yet
+    for url, links in sorted_urls:
+        if url not in visited:
+            return url
+
+    default_start_url = "https://fr.wikipedia.org/wiki/Paris"
+
+    if default_start_url in visited:
+        print("[!] All known URLs have been visited. Please provide a new seed URL.")
+        exit(1)
+    return default_start_url
+
+def get_idf(word):
+    num_pages_with_word = len(pages_per_word[word]) if word in pages_per_word else 0
+    num_pages = len(page_word_counts)
+
+    return num_pages / num_pages_with_word
+
+def get_relevant_pages(word, top_n=10):
+    tf = get_word_frequencies(word)
+    ranks = compute_page_ranks()
+    combined_scores = {url: (tf.get(url, 0) * ranks.get(url, 0)) for url in set(tf) | set(ranks)}
+    sorted_pages = sorted(combined_scores.items(), key=lambda x: x[1], reverse=True)
+    return sorted_pages[:top_n]
+
+# Todo: give more importance to headers and titles
 
 if __name__ == "__main__":
-    asyncio.run(crawl(START_URL))
-    print(sorted(compute_page_ranks().items(), key=lambda x: x[1], reverse=True)[:10])
+    load_data()
+    asyncio.run(crawl(get_start_url()))
+    save_data()
+
+    while True:
+        query = input("Enter a word to search (or 'exit' to quit): ").strip().lower()
+        if query == "exit":
+            break
+        if not re.sub('[^a-zA-Z]', '', query):
+            print("Please enter a valid word.")
+            continue
+
+        print(get_relevant_pages(query, 10))
