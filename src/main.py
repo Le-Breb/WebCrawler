@@ -8,8 +8,8 @@ from urllib.parse import urljoin, urldefrag, urlparse, unquote
 import aiohttp
 from bs4 import BeautifulSoup
 
-MAX_CONCURRENCY = 10
-MAX_PAGES = 1000  # stop after N pages to avoid going infinite
+MAX_CONCURRENCY = 20
+MAX_PAGES = 200  # stop after N pages to avoid going infinite
 
 visit_count = 0  # number of visited pages during current run
 visited = set()
@@ -61,20 +61,27 @@ def extract_links(base_url, soup):
         links.add(href)
     return links
 
-def index_page_words(base_url, soup):
-    text = soup.get_text()
+def register_page_words(base_url, text, multiplier):
     words = text.split()
-    page_word_counts[base_url] = len(words)
     for word in words:
         if not re.sub('[^a-zA-Z]', '', word):
             continue
         word = word.lower()
         if not word in pages_per_word:
             pages_per_word[word] = dict()
-        if not base_url in pages_per_word[word]:
-            pages_per_word[word][base_url] = 1
-        else:
-            pages_per_word[word][base_url] += 1
+
+        pages_per_word[word][base_url] = pages_per_word[word].setdefault(base_url, 0) + multiplier
+        page_word_counts[base_url] = page_word_counts.setdefault(base_url, 0) + multiplier
+
+
+
+def index_page_words(base_url, soup):
+    register_page_words(base_url, soup.getText(), 1)
+    for title in soup.find_all("title"):
+        register_page_words(base_url, title.getText(), 5)
+    for strength, tag_id in enumerate(range(6, 0, -1)):
+        for header in soup.find_all(f"h{tag_id}"):
+            register_page_words(base_url, header.getText(), strength + 1)
 
 async def worker(name, session, queue):
     global visit_count
